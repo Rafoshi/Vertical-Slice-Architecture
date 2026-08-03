@@ -1,406 +1,270 @@
-# Architecture Guide — Auth Microservice
+# Architecture Guide — Auth Microservice (VSA + MediatR + .NET Aspire)
 
 > **For future developers joining this project.**
-> This document explains every architectural decision made, the reasoning behind it,
-> and the trade-offs you should be aware of before making changes.
+> This is the 2026 standard for .NET microservices: feature-first, thin handlers, observable by default.
 
 ---
 
-## Table of Contents
+## Architecture Choice: Vertical Slice Architecture (VSA)
 
-1. [Architecture Choice: Ports & Adapters (Hexagonal)](#architecture-choice)
-2. [Why NOT the alternatives?](#why-not-alternatives)
-3. [Pros & Cons](#pros--cons)
-4. [Complete File Structure](#complete-file-structure)
-5. [The Dependency Rule](#the-dependency-rule)
-6. [Key Patterns Used](#key-patterns-used)
-7. [Adding a New Feature — Step by Step](#adding-a-new-feature)
-8. [FAQ for New Devs](#faq)
+VSA organizes code by **business feature**, not by technical layer.
+Every file a developer needs to understand or change a feature lives in **one folder**.
+
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│                    FEATURE SLICE (one folder)                       │
+│                                                                     │
+│  Register.cs                                                        │
+│  ├── RegisterCommand    — "what data comes in"                      │
+│  ├── RegisterValidator  — "is the data valid?" (FluentValidation)   │
+│  ├── RegisterHandler    — "what does the feature do?" (MediatR)     │
+│  └── RegisterEndpoint   — "how does HTTP reach it?" (Minimal API)   │
+└─────────────────────────────────────────────────────────────────────┘
+```
 
 ---
 
-## Architecture Choice
+## Why VSA over Hexagonal (Ports & Adapters)?
 
-### Ports & Adapters (Hexagonal Architecture)
+| Concern | Hexagonal | VSA |
+|---------|-----------|-----|
+| **Find all code for a feature** | Jump across 5 folders | Open 1 file |
+| **Add a new field** | Change 5 files across layers | Change 1-2 files |
+| **Interfaces required?** | Yes — IUserRepository, ITokenGenerator, etc. | No — inject DbContext directly |
+| **Test without a DB?** | Fast — mock the ports | Use Testcontainers (real DB, fast) |
+| **Cognitive overhead** | High — must know the "layer" every class belongs to | Low — follow the feature |
+| **Boilerplate** | High | Minimal |
+| **Best for** | Complex, multi-team enterprise apps | Microservices, high-velocity teams |
 
-**Created by:** Alistair Cockburn (2005)
-**Core idea:** Your application has a "hexagonal" shape with a pure business core in the center,
-surrounded by ports (interfaces) through which the outside world communicates.
+### The key tradeoff
 
-```
-                    ┌─────────────────────────────────┐
-                    │         OUTSIDE WORLD           │
-                    │  (HTTP, DB, Email, JWT, BCrypt)  │
-                    └──────────┬──────────────────────┘
-                               │
-          PRIMARY ADAPTERS     │     SECONDARY ADAPTERS
-          (Driving side)       │     (Driven side)
-                               │
-    HTTP Request ──────────────┼──────────────── PostgreSQL
-    Minimal API  ──────────────┼──────────────── BCrypt
-    gRPC (future)──────────────┼──────────────── Mailer (future)
-                               │
-                    ┌──────────▼──────────────────────┐
-                    │      APPLICATION CORE           │
-                    │                                 │
-                    │  ┌─────────────────────────┐   │
-                    │  │        DOMAIN           │   │
-                    │  │  User · RefreshToken    │   │
-                    │  │  Email · HashedPassword │   │
-                    │  │  Ports (interfaces)     │   │
-                    │  └─────────────────────────┘   │
-                    │                                 │
-                    │  ┌─────────────────────────┐   │
-                    │  │      APPLICATION        │   │
-                    │  │  RegisterUser Use Case  │   │
-                    │  │  LoginUser Use Case     │   │
-                    │  │  RefreshToken Use Case  │   │
-                    │  └─────────────────────────┘   │
-                    └─────────────────────────────────┘
-```
+Hexagonal forces you to think in **layers**: "Where does this go? Domain? Application? Infrastructure?"
+VSA forces you to think in **features**: "Which slice does this belong to?"
 
-**The fundamental rule:** Dependencies always point INWARD.
-
-- `Api` knows about `Application` and `Domain`
-- `Infrastructure` knows about `Domain`
-- `Application` knows about `Domain`
-- **`Domain` knows about NOTHING** — zero external dependencies
+For a focused authentication microservice, features are the right unit of organization.
 
 ---
 
-## Why NOT the Alternatives?
-
-### ❌ Traditional N-Layer (Controllers → Services → Repositories)
-
-The classic approach most .NET devs learned:
+## Solution Structure
 
 ```
-[Controller] → [Service] → [Repository] → [Database]
+/home/ioshi/www/csharp/
+│
+├── AuthSystem.slnx                  ← Solution file
+│
+├── AppHost/                         ══ .NET Aspire Orchestrator ══
+│   └── Program.cs                   Declares: Postgres + Auth API + wiring
+│                                    Run this → dashboard + all services start
+│
+├── ServiceDefaults/                 ══ Shared Observability ══
+│   └── ServiceDefaultsExtensions.cs OpenTelemetry + health checks + resilience
+│                                    All services call builder.AddServiceDefaults()
+│
+└── api/                             ══ Auth Microservice ══
+    ├── Program.cs                   Composition root (clean, ~80 lines)
+    ├── appsettings.json
+    ├── docker-compose.yml           Standalone mode (without Aspire)
+    ├── Dockerfile
+    │
+    └── src/
+        │
+        ├── Features/                ══ THE CORE: Feature Slices ══
+        │   └── Auth/
+        │       ├── Register/
+        │       │   └── Register.cs  Command + Validator + Handler + Endpoint
+        │       ├── Login/
+        │       │   └── Login.cs     Command + Validator + Handler + Endpoint
+        │       ├── Refresh/
+        │       │   └── Refresh.cs   Command + Validator + Handler + Endpoint
+        │       └── Logout/
+        │           └── Logout.cs    Command + Validator + Handler + Endpoint
+        │
+        ├── Common/                  ══ Shared cross-cutting code ══
+        │   ├── SharedKernel.cs      Result<T,E> + Email VO + HashedPassword VO
+        │   ├── Behaviors/
+        │   │   └── PipelineBehaviors.cs  ValidationBehavior + LoggingBehavior
+        │   ├── Exceptions/
+        │   │   └── AppExceptions.cs      Exception hierarchy
+        │   └── Extensions/
+        │       └── WebAppExtensions.cs   GlobalExceptionHandler + IEndpointDefinition
+        │
+        ├── Domain/                  ══ Shared data models ══
+        │   └── Entities/
+        │       ├── User.cs          Aggregate (factory method, private setters)
+        │       └── RefreshToken.cs  Token entity (rotate/revoke/detect reuse)
+        │
+        └── Infrastructure/          ══ Technical concerns ══
+            ├── Persistence/
+            │   ├── AuthDbContext.cs          EF Core context (injected into handlers)
+            │   ├── Configurations/           EF Fluent API configs
+            │   └── Migrations/               EF migrations
+            └── Security/
+                └── SecurityServices.cs       JwtGenerator + PasswordHasher + JwtOptions
 ```
 
-**Why we rejected it:**
-- Business logic leaks into Services that also handle validation, mapping, logging
-- Services depend on `DbContext` directly — you cannot test without a database
-- Adding a new feature touches every layer
-- Replacing PostgreSQL with MongoDB requires changes in Services (not just Repos)
+---
 
-### ❌ Vertical Slice Architecture (VSA)
+## The MediatR Pipeline
 
-Feature-first organization where ALL code for a feature lives together:
-`Features/RegisterUser/RegisterUserEndpoint+Handler+Validator+DbQuery.cs`
+Every feature request flows through this pipeline automatically.
+Adding a new cross-cutting concern (caching, audit logging) = add one `IPipelineBehavior`.
 
-**Why we didn't choose pure VSA:**
-- Great for large teams building many independent features fast
-- BUT: for an authentication service, the domain rules (password strength, token rotation)
-  should NOT be duplicated across slices
-- A shared, rich domain model protects us from inconsistency between features
-- Auth is security-critical — we want the compiler to enforce boundaries, not conventions
+```
+HTTP Request
+    │
+    ▼
+Minimal API Endpoint (maps HTTP → MediatR Command)
+    │
+    ▼ sender.Send(command)
+    │
+MediatR Pipeline:
+    ├── LoggingBehavior     ← logs "→ Handling RegisterCommand" + elapsed time
+    ├── ValidationBehavior  ← runs FluentValidation, throws if invalid
+    └── Handler             ← pure business logic (direct DbContext access)
+    │
+    ▼
+Result<T, E>
+    │
+    ▼
+Endpoint maps Result → HTTP Response (201, 400, 401, etc.)
+```
 
-### ✅ Why Ports & Adapters wins for Auth:
+---
 
-| Concern | Ports & Adapters |
-|---------|-----------------|
-| Can I swap PostgreSQL for MongoDB? | Yes — write a new `IUserRepository` adapter |
-| Can I test `RegisterUserHandler` without a DB? | Yes — mock `IUserRepository` |
-| Can I add a gRPC interface? | Yes — add a gRPC primary adapter |
-| Are auth rules scattered or centralized? | Centralized in Domain |
-| Is it overkill for a small service? | Slightly, but justified for security-critical code |
+## .NET Aspire Integration
+
+Aspire is the **orchestration layer** — it replaces docker-compose for development.
+
+```
+Run: dotnet run --project AppHost
+
+Aspire automatically:
+  ✅ Starts PostgreSQL container
+  ✅ Starts pgAdmin (database GUI)
+  ✅ Starts Auth API
+  ✅ Injects connection strings via service discovery (no hardcoding)
+  ✅ Opens dashboard at http://localhost:15888 with:
+     - Live logs from all services
+     - Distributed traces (follow a request across services)
+     - Metrics (request rate, error rate, DB query times)
+     - Health checks
+```
+
+**Without Aspire (standalone):** `docker compose up --build` in `api/`
+
+---
+
+## How to Add a New Feature
+
+Example: `ChangePassword`
+
+**Create one file:** `src/Features/Auth/ChangePassword/ChangePassword.cs`
+
+```csharp
+public static class ChangePassword
+{
+    // 1. Command
+    public record Command(string CurrentPassword, string NewPassword) : IRequest<Result<bool, string>>;
+
+    // 2. Validator
+    public class Validator : AbstractValidator<Command>
+    {
+        public Validator()
+        {
+            RuleFor(x => x.NewPassword).MinimumLength(8).Matches("[A-Z]").Matches("[0-9]");
+        }
+    }
+
+    // 3. Handler
+    public class Handler(AuthDbContext db, PasswordHasher hasher, IHttpContextAccessor http)
+        : IRequestHandler<Command, Result<bool, string>>
+    {
+        public async Task<Result<bool, string>> Handle(Command cmd, CancellationToken ct)
+        {
+            var userId = Guid.Parse(http.HttpContext!.User.FindFirstValue(JwtRegisteredClaimNames.Sub)!);
+            var user = await db.Users.FindAsync([userId], ct);
+            if (!hasher.Verify(cmd.CurrentPassword, user!.Password)) return "Current password is incorrect.";
+            user.UpdatePassword(hasher.Hash(cmd.NewPassword));
+            await db.SaveChangesAsync(ct);
+            return true;
+        }
+    }
+
+    // 4. Endpoint
+    public class Endpoint : IEndpointDefinition
+    {
+        public void MapEndpoints(IEndpointRouteBuilder app)
+        {
+            app.MapPost("/api/v1/auth/change-password", async (Command cmd, ISender s, CancellationToken ct) =>
+            {
+                var r = await s.Send(cmd, ct);
+                return r.Match(_ => Results.NoContent(), err => Results.Problem(detail: err, statusCode: 400));
+            }).RequireAuthorization();
+        }
+    }
+}
+```
+
+That's it. **Zero changes to existing files.** The `IEndpointDefinition` auto-registration picks it up automatically.
 
 ---
 
 ## Pros & Cons
 
-### ✅ Pros
+### ✅ Pros of VSA + MediatR + Aspire
 
-**1. Testability**
-Because the Application layer only depends on interfaces (ports), you can unit test
-every use case handler with mocks — no database, no HTTP server needed.
-```csharp
-// Test RegisterUserHandler with a fake repository — runs in milliseconds
-var handler = new RegisterUserHandler(new FakeUserRepository(), new BcryptPasswordHasher());
-```
+**1. Extreme locality**
+Everything for a feature is in one file. No folder-hopping. A new dev can understand `Register.cs` in 5 minutes.
 
-**2. Replaceability**
-Every infrastructure concern is behind an interface. Want to:
-- Switch BCrypt → Argon2? Write a new `IPasswordHasher`, swap the DI registration.
-- Switch PostgreSQL → MongoDB? Write a new `IUserRepository` adapter.
-- Switch HTTP → gRPC? Add a gRPC primary adapter. The use cases don't change.
+**2. Zero boilerplate interfaces**
+No `IUserRepository`, no `ITokenGenerator`. DbContext is injected directly. If you need to swap databases, change one place.
 
-**3. Domain Purity**
-The `Domain` project has ZERO NuGet dependencies. It compiles in milliseconds and
-can be understood by reading just the entities and port interfaces.
-This is your *source of truth* for business rules.
+**3. Pipeline behaviors = free cross-cutting concerns**
+Validation, logging, caching — add a `IPipelineBehavior<,>` and it runs on EVERY handler, zero handler code changes.
 
-**4. Security by Design**
-Auth rules live in one place:
-- Password validation → `RegisterUserHandler`
-- Token rotation → `RefreshTokenHandler`
-- Reuse detection → `RefreshTokenHandler`
-- Anti-enumeration → `LoginUserHandler` (same error for wrong email OR wrong password)
+**4. Aspire replaces docker-compose AND config hell**
+No hardcoded connection strings. Service discovery injects everything. The dashboard replaces Kibana/Grafana for local dev.
 
-**5. Compiler-enforced Boundaries**
-The type system prevents mistakes:
-- `HashedPassword` type: you cannot accidentally pass a plain-text string where a hash is expected
-- `Email` type: you cannot skip validation — you must call `Email.Create()` which returns a `Result`
-- `Result<T,E>`: you cannot ignore error cases — the compiler forces you to call `.Match()`
+**5. Independent deployability**
+Each feature slice is self-contained. Two devs can work on `Login` and `Refresh` with zero merge conflicts.
 
-### ⚠️ Cons (be honest with yourself)
+**6. Auto-registration**
+`builder.Services.AddEndpoints()` scans the assembly. `builder.Services.AddValidatorsFromAssembly(...)` scans for validators. `AddMediatR(...)` scans for handlers. Adding a feature = add a file, nothing else.
 
-**1. More boilerplate for simple changes**
-Adding a new field to `User` requires: domain entity change, EF configuration change,
-use case handler update, API contract update. It's more files than N-Layer.
+### ⚠️ Cons
 
-**2. Steeper learning curve**
-Developers unfamiliar with hexagonal architecture, DDD, or railway-oriented programming
-will need ~1-2 days to understand the flow before they can contribute effectively.
+**1. DbContext in handlers = no repository abstraction**
+Unit testing handlers requires a real database (use Testcontainers) or an EF Core in-memory provider.
+In Hexagonal, you could mock `IUserRepository` with a fake.
 
-**3. Over-engineering risk**
-For a tiny CRUD service with no business rules, this architecture is overkill.
-It is justified here because:
-- Authentication has complex, security-critical business rules
-- Testability is non-negotiable for security code
-- The service will grow (passkeys, OAuth, MFA)
+**2. Shared logic can become murky**
+When two slices need the same behavior (e.g., "find user or throw"), there's no prescribed place.
+Convention: extract to a `Common/` or `Queries/` static helper — but it requires discipline.
 
-**4. Interface proliferation**
-Every secondary port has an interface + at least one implementation.
-For very simple cases, this feels like unnecessary indirection.
-The payoff comes when writing tests or swapping implementations.
+**3. "God slice" risk**
+A feature slice can grow large if a handler has complex business logic.
+Convention: keep handlers under ~50 lines. Extract domain logic to domain entities.
 
----
-
-## Complete File Structure
-
-```
-api/
-│
-├── Program.cs                              ← Composition Root (thin wiring only)
-├── appsettings.json                        ← Base configuration
-├── appsettings.Development.json            ← Dev overrides (verbose logging)
-├── api.csproj                              ← Single project (all layers in one assembly)
-├── Dockerfile                              ← Multi-stage build, non-root user
-├── docker-compose.yml                      ← Postgres + API with health checks
-│
-└── src/
-    │
-    ├── Domain/                             ══════════════════════════════
-    │   │                                   LAYER: DOMAIN
-    │   │                                   • Zero external dependencies
-    │   │                                   • Pure C# — no framework imports
-    │   │                                   • Defines WHAT the app needs
-    │   ├── Entities/
-    │   │   ├── User.cs                     Aggregate root — factory method pattern
-    │   │   └── RefreshToken.cs             Token entity with lifecycle methods
-    │   │
-    │   ├── ValueObjects/
-    │   │   ├── Email.cs                    Self-validating, immutable record
-    │   │   └── HashedPassword.cs           Strongly-typed wrapper (type safety)
-    │   │
-    │   ├── Exceptions/
-    │   │   └── DomainException.cs          Exception hierarchy (for truly exceptional cases)
-    │   │
-    │   └── Ports/                          ← SECONDARY PORTS (outbound interfaces)
-    │       ├── IUserRepository.cs          How we need to store users
-    │       ├── IRefreshTokenRepository.cs  How we need to store tokens
-    │       ├── IPasswordHasher.cs          How we need to hash passwords
-    │       └── ITokenGenerator.cs          How we need to generate tokens
-    │
-    ├── Application/                        ══════════════════════════════
-    │   │                                   LAYER: APPLICATION
-    │   │                                   • Orchestrates domain + ports
-    │   │                                   • One handler per use case (SRP)
-    │   │                                   • No framework dependencies
-    │   ├── Common/
-    │   │   └── Result.cs                   Railway-oriented error handling monad
-    │   │
-    │   └── UseCases/
-    │       ├── RegisterUser/
-    │       │   ├── RegisterUserCommand.cs  Input DTO + IRequest marker (MediatR)
-    │       │   └── RegisterUserHandler.cs  Validates → Creates → Persists
-    │       │
-    │       ├── LoginUser/
-    │       │   ├── LoginUserCommand.cs     + TokenPair response DTO + JwtOptions
-    │       │   └── LoginUserHandler.cs     Validates creds → Issues token pair
-    │       │
-    │       ├── RefreshToken/
-    │       │   ├── RefreshTokenCommand.cs
-    │       │   └── RefreshTokenHandler.cs  Rotation + reuse detection logic
-    │       │
-    │       └── RevokeToken/
-    │           ├── RevokeTokenCommand.cs
-    │           └── RevokeTokenHandler.cs   Logout — invalidates refresh token
-    │
-    ├── Infrastructure/                     ══════════════════════════════
-    │   │                                   LAYER: INFRASTRUCTURE
-    │   │                                   • Implements all secondary ports
-    │   │                                   • Knows about EF Core, BCrypt, JWT
-    │   │                                   • NEVER imported by Domain/Application
-    │   ├── Persistence/
-    │   │   ├── AuthDbContext.cs            EF Core context (sealed, config-based)
-    │   │   ├── Configurations/
-    │   │   │   ├── UserConfiguration.cs    Fluent API: columns, indexes, conversions
-    │   │   │   └── RefreshTokenConfiguration.cs
-    │   │   └── Repositories/
-    │   │       ├── UserRepository.cs       ← Implements IUserRepository (EF Core)
-    │   │       └── RefreshTokenRepository.cs ← Implements IRefreshTokenRepository
-    │   │
-    │   ├── Security/
-    │   │   ├── BcryptPasswordHasher.cs     ← Implements IPasswordHasher (BCrypt)
-    │   │   └── JwtTokenGenerator.cs        ← Implements ITokenGenerator (JWT)
-    │   │
-    │   └── DependencyInjection.cs          Wires ports → adapters + JWT Auth config
-    │
-    └── Api/                                ══════════════════════════════
-        │                                   LAYER: API (Primary Adapters)
-        │                                   • Knows about HTTP
-        │                                   • Maps HTTP ↔ MediatR commands
-        │                                   • Does NOT contain business logic
-        ├── Endpoints/
-        │   └── AuthEndpoints.cs            Minimal API groups (POST/DELETE /auth/*)
-        │
-        ├── Middleware/
-        │   └── GlobalExceptionHandler.cs   RFC 9457 Problem Details error responses
-        │
-        ├── Contracts/
-        │   └── AuthContracts.cs            HTTP Request/Response DTOs (wire format)
-        │
-        └── DependencyInjection.cs          MediatR + ProblemDetails + OpenAPI setup
-```
-
----
-
-## The Dependency Rule
-
-This is the most important rule in the entire codebase. **NEVER violate it.**
-
-```
-✅ ALLOWED:
-  Api         → Application  (e.g., sends MediatR commands)
-  Api         → Domain       (e.g., uses domain entities in contracts)
-  Application → Domain       (e.g., calls domain factory methods)
-  Infrastructure → Domain    (e.g., implements IUserRepository)
-
-❌ FORBIDDEN:
-  Domain      → Application  (domain cannot know about use cases)
-  Domain      → Infrastructure (domain cannot know EF Core exists)
-  Application → Infrastructure (application cannot know BCrypt exists)
-  Application → Api          (no circular dependencies)
-```
-
-**How to enforce this in the future:**
-Add ArchUnitNET as a test dependency and write architectural unit tests:
-```csharp
-[Fact]
-public void Domain_should_not_depend_on_Infrastructure()
-{
-    var result = Types.InAssembly(DomainAssembly)
-        .ShouldNot().HaveDependencyOn("AuthService.Infrastructure")
-        .GetResult();
-    result.IsSuccessful.Should().BeTrue();
-}
-```
-
----
-
-## Key Patterns Used
-
-### 1. Result<T, E> — Railway-Oriented Programming
-
-**Instead of:** throwing exceptions for expected failures (bad email, wrong password)
-**We use:** `Result<T, E>` which forces the caller to handle both success and failure
-
-```csharp
-// The compiler FORCES you to handle both paths:
-return result.Match(
-    onSuccess: id   => Results.Created(...),
-    onError:   err  => Results.Problem(...)
-);
-```
-
-### 2. Value Objects — Type Safety
-
-```csharp
-// ❌ Without value objects — easy to mix up strings:
-void CreateUser(string email, string passwordHash) { ... }
-CreateUser(passwordHash, email); // BUG: args swapped, compiles fine
-
-// ✅ With value objects — impossible to mix up:
-void CreateUser(Email email, HashedPassword password) { ... }
-CreateUser(password, email); // ✅ COMPILE ERROR
-```
-
-### 3. Factory Method Pattern
-
-Entities are NEVER created with `new User()` from outside the Domain.
-Instead, `User.Create(email, password)` is the single place where a valid User is born.
-This guarantees invariants: Id is always a new GUID, CreatedAt is always UTC, etc.
-
-### 4. MediatR (Mediator Pattern)
-
-The API layer sends a Command to MediatR. MediatR finds the handler and calls it.
-This decouples the HTTP endpoint from the use case handler — the endpoint does NOT
-import the handler class directly. Adding a new behavior (logging, validation, caching)
-is done via MediatR pipeline behaviors without touching any handler.
-
-### 5. Refresh Token Rotation + Reuse Detection
-
-```
-First login:     Token A issued, stored in DB
-Refresh (legit): Token A → Token B (A marked replaced, B issued)
-Replay attack:   Token A replayed → A is already revoked → ALL tokens for user revoked
-                 User must log in again (attacker loses access)
-```
-
----
-
-## Adding a New Feature
-
-Example: Add "Change Password" endpoint.
-
-**Step 1 — Domain Port** (if new persistence is needed)
-Add `UpdatePasswordAsync(User user)` to `IUserRepository` if needed, or use existing.
-
-**Step 2 — Application Use Case**
-```
-src/Application/UseCases/ChangePassword/
-  ├── ChangePasswordCommand.cs   (email, old password, new password)
-  └── ChangePasswordHandler.cs  (verify old → hash new → update user → save)
-```
-
-**Step 3 — Infrastructure** (only if new port was added)
-Implement the new method in `UserRepository.cs`.
-
-**Step 4 — API Contract**
-Add `ChangePasswordRequest` to `AuthContracts.cs`.
-
-**Step 5 — Endpoint**
-Add `group.MapPut("/change-password", ChangePasswordAsync)` to `AuthEndpoints.cs`.
-
-That's it. Existing handlers and domain logic are untouched.
+**4. Aspire is dev-only (for now)**
+Aspire's AppHost orchestrates development. In production, you still need Kubernetes/ECS/Azure Container Apps.
+Aspire generates deployment manifests but doesn't manage prod deployments yet.
 
 ---
 
 ## FAQ
 
-**Q: Why not use ASP.NET Core Identity?**
-A: Identity is a framework, not a library. It imposes its own User model, tables, and DI setup.
-By building our own thin auth layer, we have full control over the domain model and can
-understand every line of code. In production, you'd evaluate OpenIddict on top of this foundation.
+**Q: Why no IUserRepository like before?**
+In VSA, the handler IS the "repository" for its slice. `db.Users.AnyAsync(...)` IS your repository call.
+The abstraction doesn't add value when the feature is the unit of isolation.
 
-**Q: Why EF Core instead of Dapper?**
-A: EF Core gives us migrations, change tracking, and value object conversions with minimal boilerplate.
-The `IUserRepository` interface means we can replace it with Dapper in ~1 hour if needed.
+**Q: How do we test handlers without a repository mock?**
+Use `Testcontainers.PostgreSQL` — spins up a real Postgres in a Docker container per test, tears it down after.
+This is the modern approach: test against real infrastructure, not mocks.
 
-**Q: Why are all layers in one .csproj instead of separate projects?**
-A: For simplicity and developer experience in a single-service context.
-The dependency rule is enforced by conventions and (optionally) ArchUnitNET tests.
-In a multi-team monorepo, you'd split into separate projects for compiler-enforced isolation.
+**Q: Can we combine VSA with some domain richness?**
+Yes. Domain entities (`User`, `RefreshToken`) still have private setters, factory methods, and behavior methods.
+The domain is "thin" because auth business rules are simple. Richer domains would have more entity behavior.
 
-**Q: Why Minimal APIs instead of Controllers?**
-A: Minimal APIs are faster (less middleware overhead), AOT-compatible, and more explicit.
-Controllers add magic (model binding, filters) that Minimal APIs make explicit.
-They also compose better with endpoint groups in .NET 10.
-
-**Q: What is the recommended way to run migrations?**
-A: Install the EF Core tools: `dotnet tool install -g dotnet-ef`
-Then: `dotnet ef migrations add <MigrationName>` and `dotnet ef database update`.
-In production, run migrations as part of the deployment pipeline, not on app startup.
+**Q: Why not ControllerBase?**
+Minimal APIs are faster (less reflection overhead), AOT-compatible, and more explicit.
+Each endpoint declares exactly what it produces — no magic attributes.

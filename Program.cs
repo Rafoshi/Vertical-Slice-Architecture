@@ -1,85 +1,138 @@
-using AuthService.Api;
-using AuthService.Api.Endpoints;
-using AuthService.Infrastructure;
+using System.Text;
+using AuthService.Common.Behaviors;
+using AuthService.Common.Extensions;
+using AuthService.Features.Auth.Register;
 using AuthService.Infrastructure.Persistence;
+using AuthService.Infrastructure.Security;
+using FluentValidation;
+using MediatR;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.IdentityModel.Tokens;
 using Scalar.AspNetCore;
 using Serilog;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// COMPOSITION ROOT
-// This is the only place where all layers meet. It wires everything together.
-// The rest of the codebase has zero knowledge of the other layers (by design).
+// COMPOSITION ROOT — VSA + Aspire edition
+// Dramatically simpler than the Hexagonal version:
+// - No port/adapter registrations
+// - No layer-by-layer DI setup
+// - Features are self-registering via IEndpointDefinition
 // ─────────────────────────────────────────────────────────────────────────────
 
-// Configure Serilog early so startup errors are captured
-Log.Logger = new LoggerConfiguration()
-    .WriteTo.Console()
-    .CreateBootstrapLogger();
+Log.Logger = new LoggerConfiguration().WriteTo.Console().CreateBootstrapLogger();
 
 try
 {
     var builder = WebApplication.CreateBuilder(args);
 
-    // ── Logging ──────────────────────────────────────────────────────────────
-    builder.Host.UseSerilog((ctx, services, cfg) =>
+    // ── Aspire Service Defaults (OTel + health checks + service discovery) ────
+    builder.AddServiceDefaults();
+
+    // ── Structured Logging via Serilog ────────────────────────────────────────
+    builder.Host.UseSerilog((ctx, svc, cfg) =>
         cfg.ReadFrom.Configuration(ctx.Configuration)
-           .ReadFrom.Services(services)
+           .ReadFrom.Services(svc)
            .Enrich.FromLogContext()
            .WriteTo.Console(outputTemplate:
                "[{Timestamp:HH:mm:ss} {Level:u3}] {SourceContext} — {Message:lj}{NewLine}{Exception}"));
 
-    // ── Layer registrations ───────────────────────────────────────────────────
-    builder.Services
-        .AddInfrastructure(builder.Configuration)  // EF Core + Repos + Security + JWT Auth
-        .AddApiServices();                          // MediatR + ProblemDetails + OpenAPI
+    // ── Database (EF Core + PostgreSQL) ──────────────────────────────────────
+    // When run via Aspire AppHost, "auth-db" is resolved via service discovery.
+    // When run standalone, "DefaultConnection" from appsettings is used.
+    var connectionString = builder.Configuration.GetConnectionString("auth-db")
+        ?? builder.Configuration.GetConnectionString("DefaultConnection");
+
+    builder.Services.AddDbContext<AuthDbContext>(opts =>
+        opts.UseNpgsql(connectionString,
+            npgsql => npgsql.EnableRetryOnFailure(maxRetryCount: 3)));
+
+    // ── JWT Options (strongly typed) ──────────────────────────────────────────
+    builder.Services.AddOptions<JwtOptions>()
+        .BindConfiguration(JwtOptions.SectionName)
+        .ValidateDataAnnotations()
+        .ValidateOnStart();
+
+    var jwtSettings = builder.Configuration.GetSection(JwtOptions.SectionName).Get<JwtOptions>()!;
+
+    // ── Authentication & Authorization ────────────────────────────────────────
+    builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+        .AddJwtBearer(o =>
+        {
+            o.TokenValidationParameters = new TokenValidationParameters
+            {
+                ValidateIssuer = true,
+                ValidateAudience = true,
+                ValidateLifetime = true,
+                ValidateIssuerSigningKey = true,
+                ValidIssuer = jwtSettings.Issuer,
+                ValidAudience = jwtSettings.Audience,
+                IssuerSigningKey = new SymmetricSecurityKey(
+                    Encoding.UTF8.GetBytes(jwtSettings.Secret)),
+                ClockSkew = TimeSpan.Zero
+            };
+        });
+    builder.Services.AddAuthorization();
+
+    // ── Security Services (concrete, no interfaces needed in VSA) ────────────
+    builder.Services.AddScoped<JwtGenerator>();
+    builder.Services.AddScoped<PasswordHasher>();
+
+    // ── MediatR + Pipeline Behaviors ─────────────────────────────────────────
+    // MediatR discovers all handlers in this assembly automatically.
+    // Behaviors run in order: Logging → Validation → Handler
+    builder.Services.AddMediatR(cfg =>
+    {
+        cfg.RegisterServicesFromAssemblyContaining<RegisterHandler>();
+        cfg.AddBehavior(typeof(IPipelineBehavior<,>), typeof(LoggingBehavior<,>));
+        cfg.AddBehavior(typeof(IPipelineBehavior<,>), typeof(ValidationBehavior<,>));
+    });
+
+    // ── FluentValidation (auto-discovers all validators in assembly) ──────────
+    builder.Services.AddValidatorsFromAssemblyContaining<RegisterValidator>();
+
+    // ── API Services ──────────────────────────────────────────────────────────
+    builder.Services.AddProblemDetails();
+    builder.Services.AddExceptionHandler<GlobalExceptionHandler>();
+    builder.Services.AddOpenApi();
+
+    // ── Auto-register all IEndpointDefinition implementations ────────────────
+    builder.Services.AddEndpoints();
 
     // ─────────────────────────────────────────────────────────────────────────
     var app = builder.Build();
 
-    // ── Auto-run EF Core migrations on startup (dev/demo convenience) ─────────
-    // In production: use a dedicated migration runner or deployment script instead
+    // ── Auto-run EF migrations on startup (dev convenience) ──────────────────
     using (var scope = app.Services.CreateScope())
     {
         var db = scope.ServiceProvider.GetRequiredService<AuthDbContext>();
         await db.Database.MigrateAsync();
-        Log.Information("Database migrations applied successfully.");
     }
 
-    // ── Middleware pipeline ───────────────────────────────────────────────────
-    // ORDER MATTERS: Exception handler must be first to catch errors from all subsequent middleware
+    // ── Middleware Pipeline ───────────────────────────────────────────────────
     app.UseExceptionHandler();
 
     if (app.Environment.IsDevelopment())
     {
-        // OpenAPI JSON spec
         app.MapOpenApi();
-        // Scalar — beautiful interactive API docs at /scalar
-        app.MapScalarApiReference(options =>
+        app.MapScalarApiReference(o =>
         {
-            options.Title = "Auth Microservice API";
-            options.Theme = ScalarTheme.DeepSpace;
-            options.WithDefaultHttpClient(ScalarTarget.CSharp, ScalarClient.HttpClient);
+            o.Title = "Auth Microservice";
+            o.Theme = ScalarTheme.DeepSpace;
         });
     }
 
-    app.UseSerilogRequestLogging(options =>
-    {
-        options.MessageTemplate = "HTTP {RequestMethod} {RequestPath} → {StatusCode} in {Elapsed:0.0}ms";
-    });
+    app.UseSerilogRequestLogging(o =>
+        o.MessageTemplate = "HTTP {RequestMethod} {RequestPath} → {StatusCode} in {Elapsed:0.0}ms");
 
     app.UseAuthentication();
     app.UseAuthorization();
 
-    // ── Route mapping ─────────────────────────────────────────────────────────
-    app.MapAuthEndpoints();
+    // ── Map all feature endpoints + Aspire health endpoints ──────────────────
+    app.MapAllEndpoints();      // Auto-discovers all IEndpointDefinition
+    app.MapDefaultEndpoints();  // Aspire health check endpoints
 
-    // Health check endpoint
-    app.MapGet("/health", () => Results.Ok(new { status = "healthy", timestamp = DateTimeOffset.UtcNow }))
-        .WithTags("Health")
-        .AllowAnonymous();
-
-    Log.Information("Auth Microservice starting up...");
+    Log.Information("Auth Microservice (VSA + Aspire) starting...");
     await app.RunAsync();
 }
 catch (Exception ex)

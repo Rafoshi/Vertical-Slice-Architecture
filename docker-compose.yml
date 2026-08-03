@@ -1,7 +1,4 @@
 services:
-  # ─────────────────────────────────────────────────────────────────────────────
-  # PostgreSQL 17 — Auth Service database
-  # ─────────────────────────────────────────────────────────────────────────────
   postgres:
     image: postgres:17-alpine
     container_name: auth_postgres
@@ -19,11 +16,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
-      start_period: 10s
 
-  # ─────────────────────────────────────────────────────────────────────────────
-  # Auth Microservice (.NET 10)
-  # ─────────────────────────────────────────────────────────────────────────────
   api:
     build:
       context: .
@@ -38,18 +31,9 @@ services:
       Jwt__Secret: "dev-super-secret-key-minimum-32-characters-long!!"
       Jwt__Issuer: "auth-microservice"
       Jwt__Audience: "auth-clients"
-      Jwt__AccessTokenExpirationMinutes: "15"
-      Jwt__RefreshTokenExpirationDays: "7"
     depends_on:
       postgres:
         condition: service_healthy
-    healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:8080/health || exit 1"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 15s
 
 volumes:
   postgres_data:
-    driver: local

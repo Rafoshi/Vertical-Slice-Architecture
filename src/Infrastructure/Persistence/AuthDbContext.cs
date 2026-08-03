@@ -1,12 +1,12 @@
-using AuthService.Domain.Entities;
+using AuthService.Domain;
 using Microsoft.EntityFrameworkCore;
 
 namespace AuthService.Infrastructure.Persistence;
 
 /// <summary>
-/// EF Core DbContext — the infrastructure implementation of our persistence port.
-/// Sealed to prevent accidental inheritance. Configuration is applied from
-/// separate IEntityTypeConfiguration classes (Single Responsibility Principle).
+/// EF Core DbContext — injected directly into feature handlers in VSA.
+/// No repository layer needed: the handler IS the repository for its slice.
+/// DbSets are exposed so each feature slice can compose its own queries.
 /// </summary>
 public sealed class AuthDbContext(DbContextOptions<AuthDbContext> options) : DbContext(options)
 {
@@ -15,7 +15,6 @@ public sealed class AuthDbContext(DbContextOptions<AuthDbContext> options) : DbC
 
     protected override void OnModelCreating(ModelBuilder builder)
     {
-        // Auto-discovers all IEntityTypeConfiguration<T> in this assembly
         builder.ApplyConfigurationsFromAssembly(typeof(AuthDbContext).Assembly);
         base.OnModelCreating(builder);
     }
